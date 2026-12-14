@@ -524,6 +524,50 @@ impl ElementData {
         href(ns!()).or_else(|| href(ns!(xlink)))
     }
 
+    pub(crate) fn is_html_img(&self) -> bool {
+        self.name.ns == ns!(html) && self.name.local == local_name!("img")
+    }
+
+    pub(crate) fn is_svg_image(&self) -> bool {
+        cfg!(feature = "svg")
+            && self.name.ns == ns!(svg)
+            && matches!(self.name.local.as_ref(), "image" | "feImage")
+    }
+
+    pub(crate) fn is_image_source_attr(&self, name: &QualName) -> bool {
+        if self.is_html_img() {
+            name.ns == ns!() && name.local == local_name!("src")
+        } else {
+            self.is_svg_image()
+                && name.local == local_name!("href")
+                && (name.ns == ns!()
+                    || (name.ns == ns!(xlink)
+                        && !self.attrs.iter().any(|attr| {
+                            attr.name.ns == ns!() && attr.name.local == local_name!("href")
+                        })))
+        }
+    }
+
+    pub(crate) fn image_source_attr(&self) -> Option<&str> {
+        if self.is_html_img() {
+            self.attrs
+                .iter()
+                .find(|attr| attr.name.ns == ns!() && attr.name.local == local_name!("src"))
+                .map(|attr| attr.value.as_str())
+        } else if self.is_svg_image() {
+            // usvg resolves `data:` URLs and `#fragment` references itself.
+            self.svg_href().filter(|href| {
+                !href.starts_with('#')
+                    && !href
+                        .trim_start()
+                        .get(..5)
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+            })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn flush_required_state(&mut self) {
         if self.name.ns != ns!(html)
             || !matches!(

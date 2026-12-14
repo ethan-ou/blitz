@@ -14,10 +14,10 @@ use dioxus_html::{
     AnimationData, BeforeInputData, CancelData, ClipboardData, CompositionData, DataTransfer,
     DragData, FileData, FocusData, FormData, FormValue, HasAnimationData, HasBeforeInputData,
     HasClipboardData, HasDataTransferData, HasDragData, HasFileData, HasFocusData, HasFormData,
-    HasKeyboardData, HasMouseData, HasPointerData, HasResizeData, HasScrollData, HasSelectionData,
-    HasTouchData, HasTouchPointData, HasTransitionData, HasWheelData, HtmlEventConverter,
-    ImageData, InputType, KeyboardData, MediaData, MountedData, MountedError, MountedResult,
-    MouseData, NativeDataTransfer, NativeFileData, PlatformEventData, PointerData,
+    HasImageData, HasKeyboardData, HasMouseData, HasPointerData, HasResizeData, HasScrollData,
+    HasSelectionData, HasTouchData, HasTouchPointData, HasTransitionData, HasWheelData,
+    HtmlEventConverter, ImageData, InputType, KeyboardData, MediaData, MountedData, MountedError,
+    MountedResult, MouseData, NativeDataTransfer, NativeFileData, PlatformEventData, PointerData,
     RenderedElementBacking, ResizeData, ResizeResult, ScrollBehavior, ScrollData,
     ScrollLogicalPosition, ScrollToOptions, SelectionData, SelectionDirection, TextSelection,
     ToggleData, TouchData, TouchPoint, TransitionData, VisibleData, WheelData,
@@ -109,8 +109,8 @@ impl HtmlEventConverter for NativeConverter {
         event.downcast::<NativeDragData>().unwrap().clone().into()
     }
 
-    fn convert_image_data(&self, _event: &PlatformEventData) -> ImageData {
-        unimplemented!("todo: convert_image_data in dioxus-native. requires support in blitz")
+    fn convert_image_data(&self, event: &PlatformEventData) -> ImageData {
+        event.downcast::<NativeImageData>().unwrap().clone().into()
     }
 
     fn convert_media_data(&self, _event: &PlatformEventData) -> MediaData {
@@ -167,6 +167,27 @@ impl HtmlEventConverter for NativeConverter {
 
     fn convert_visible_data(&self, _event: &PlatformEventData) -> VisibleData {
         unimplemented!("todo: convert_visible_data in dioxus-native. requires support in blitz")
+    }
+}
+
+#[derive(Clone)]
+pub struct NativeImageData {
+    load_error: bool,
+}
+
+impl NativeImageData {
+    pub fn new(load_error: bool) -> Self {
+        Self { load_error }
+    }
+}
+
+impl HasImageData for NativeImageData {
+    fn load_error(&self) -> bool {
+        self.load_error
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
