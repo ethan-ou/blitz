@@ -29,6 +29,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     doc: &BaseDocument,
     transform: Affine,
     inline_root_id: NodeId,
+    layer_filter: Option<InlinePaintLayer>,
 ) {
     for line in lines {
         for item in line.items() {
@@ -39,6 +40,11 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             let node_id = glyph_run.style().brush.id;
             if node_id == inline_root_id {
                 continue;
+            }
+            if let Some(target) = layer_filter {
+                if inline_run_paint_layer(doc, node_id, inline_root_id) != target {
+                    continue;
+                }
             }
 
             let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
@@ -80,6 +86,96 @@ pub(crate) fn draw_inline_backgrounds<'a>(
 pub(crate) struct RunRecord {
     pub(crate) fill_color: Color,
     pub(crate) shadows: Option<Arc<[ResolvedTextShadow]>>,
+    pub(crate) paint: bool,
+}
+
+/// CSS 2.1 Appendix E paint layer for an inline glyph run relative to its inline root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InlinePaintLayer {
+    NegZ(i32),
+    InFlow,
+    PositionedZero,
+    PosZ(i32),
+}
+
+#[derive(Default)]
+pub(crate) struct InlineLayers {
+    pub(crate) neg_z: smallvec::SmallVec<[i32; 2]>,
+    pub(crate) has_in_flow: bool,
+    pub(crate) has_pos_zero: bool,
+    pub(crate) pos_z: smallvec::SmallVec<[i32; 2]>,
+}
+
+pub(crate) fn inline_run_paint_layer(
+    doc: &BaseDocument,
+    run_node_id: NodeId,
+    inline_root_id: NodeId,
+) -> InlinePaintLayer {
+    let mut path = smallvec::SmallVec::<[NodeId; 8]>::new();
+    let mut walk = Some(run_node_id);
+    while let Some(id) = walk {
+        if id == inline_root_id {
+            break;
+        }
+        path.push(id);
+        walk = doc.get_node(id).and_then(|n| n.parent);
+    }
+
+    let mut layer = InlinePaintLayer::InFlow;
+    for &id in path.iter().rev() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        let Some(styles) = node.primary_styles() else {
+            continue;
+        };
+        if styles.clone_position() != style::computed_values::position::T::Static {
+            let z = match styles.get_position().z_index {
+                style::values::computed::ZIndex::Integer(n) => n,
+                style::values::computed::ZIndex::Auto => 0,
+            };
+            if z < 0 {
+                return InlinePaintLayer::NegZ(z);
+            } else if z > 0 {
+                return InlinePaintLayer::PosZ(z);
+            } else {
+                layer = InlinePaintLayer::PositionedZero;
+            }
+        }
+    }
+    layer
+}
+
+pub(crate) fn collect_inline_layers<'a>(
+    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    doc: &BaseDocument,
+    inline_root_id: NodeId,
+) -> InlineLayers {
+    let mut layers = InlineLayers::default();
+    for line in lines {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            match inline_run_paint_layer(doc, glyph_run.style().brush.id, inline_root_id) {
+                InlinePaintLayer::NegZ(z) => {
+                    if !layers.neg_z.contains(&z) {
+                        layers.neg_z.push(z);
+                    }
+                }
+                InlinePaintLayer::InFlow => layers.has_in_flow = true,
+                InlinePaintLayer::PositionedZero => layers.has_pos_zero = true,
+                InlinePaintLayer::PosZ(z) => {
+                    if !layers.pos_z.contains(&z) {
+                        layers.pos_z.push(z);
+                    }
+                }
+            }
+        }
+    }
+    layers.neg_z.sort_unstable();
+    layers.pos_z.sort_unstable();
+    layers
 }
 
 /// Reusable scratch storage for drawing text across all inline formatting contexts in a
@@ -97,6 +193,7 @@ pub(crate) struct DrawTextContext {
 pub(crate) struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
+    pub layer_filter: Option<InlinePaintLayer>,
 }
 
 pub(crate) fn stroke_text<'a>(
@@ -111,6 +208,7 @@ pub(crate) fn stroke_text<'a>(
     let TextPaintOptions {
         scale,
         brush_override,
+        layer_filter,
     } = options;
     let DrawTextContext {
         stack,
@@ -190,13 +288,20 @@ pub(crate) fn stroke_text<'a>(
                 .last()
                 .map(|e| (e.fill_color, e.text_shadows.clone()))
                 .unwrap_or((Color::BLACK, None));
+            let paint = layer_filter
+                .is_none_or(|target| inline_run_paint_layer(doc, style.brush.id, inline_root_id) == target);
             let fill_color = brush_override.unwrap_or(fill_color);
-            let shadows = shadows.filter(|_| brush_override.is_none());
+            let shadows = shadows.filter(|_| paint && brush_override.is_none());
             line_has_shadows |= shadows.is_some();
             run_records.push(RunRecord {
                 fill_color,
                 shadows,
+                paint,
             });
+
+            if !paint {
+                continue;
+            }
 
             // Accumulate this run's contribution to each decorating box on its ancestor
             // path. The decoration is drawn once per box after the whole line has been
@@ -280,7 +385,9 @@ pub(crate) fn stroke_text<'a>(
 
         // Pass 3: the glyphs themselves.
         for (glyph_run, record) in glyph_runs(&line).zip(run_records.iter()) {
-            draw_glyph_run(scene, &glyph_run, record.fill_color, transform);
+            if record.paint {
+                draw_glyph_run(scene, &glyph_run, record.fill_color, transform);
+            }
         }
 
         // Pass 4: decorations, on top of the glyphs.

@@ -18,7 +18,9 @@ use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
-use crate::text::{DrawTextContext, TextPaintOptions};
+use crate::text::{
+    DrawTextContext, InlineLayers, InlinePaintLayer, TextPaintOptions, collect_inline_layers,
+};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{AntiAliasing, PaintScene, Scene};
 use blitz_dom::node::{
@@ -423,6 +425,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     TextPaintOptions {
                         scale: self.scale,
                         brush_override: Some(Color::BLACK),
+                        layer_filter: None,
                     },
                     node.id,
                     &mut self.draw_text_context.borrow_mut(),
@@ -730,6 +733,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 };
 
                                 cx.transform = self.scrolled_transform(node, cx.transform);
+                                let inline_layers = cx.inline_layers();
+
+                                // CSS 2.1 Appendix E step 3: negative z-index stacking contexts (most negative first).
+                                cx.draw_neg_z_layers(
+                                    scene,
+                                    cx.transform,
+                                    child_clip_rect,
+                                    content_position,
+                                    &inline_layers.neg_z,
+                                );
+
+                                // CSS 2.1 Appendix E steps 4-5: non-positioned block/inline-block children & floats.
+                                cx.draw_paint_children(scene, cx.transform, child_clip_rect, false);
+
+                                // CSS 2.1 Appendix E steps 6-7: in-flow replaced content, inline text, and list markers.
                                 cx.draw_image(scene);
                                 #[cfg(feature = "svg")]
                                 cx.draw_svg(scene);
@@ -738,9 +756,33 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_sub_document(scene);
                                 cx.draw_input(scene);
                                 cx.draw_text_input_text(scene, content_position);
-                                cx.draw_inline_layout(scene, content_position);
+                                if inline_layers.has_in_flow {
+                                    cx.draw_inline_layout(
+                                        scene,
+                                        content_position,
+                                        Some(InlinePaintLayer::InFlow),
+                                    );
+                                }
                                 cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
+
+                                // CSS 2.1 Appendix E step 8: positioned descendants with z-index: auto or 0.
+                                cx.draw_paint_children(scene, cx.transform, child_clip_rect, true);
+                                if inline_layers.has_pos_zero {
+                                    cx.draw_inline_layout(
+                                        scene,
+                                        content_position,
+                                        Some(InlinePaintLayer::PositionedZero),
+                                    );
+                                }
+
+                                // CSS 2.1 Appendix E step 9: positive z-index stacking contexts (least positive first).
+                                cx.draw_pos_z_layers(
+                                    scene,
+                                    cx.transform,
+                                    child_clip_rect,
+                                    content_position,
+                                    &inline_layers.pos_z,
+                                );
                             },
                         );
 
@@ -1022,7 +1064,26 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn inline_layers(&self) -> InlineLayers {
+        if !self.node.flags.is_inline_root() {
+            return InlineLayers::default();
+        }
+        let Some(text_layout) = self.element.inline_layout_data.as_ref() else {
+            return InlineLayers::default();
+        };
+        collect_inline_layers(
+            text_layout.layout.lines(),
+            self.context.dom,
+            self.node.id,
+        )
+    }
+
+    fn draw_inline_layout(
+        &self,
+        scene: &mut impl PaintScene,
+        pos: Point,
+        layer_filter: Option<InlinePaintLayer>,
+    ) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
                 .inline_layout_data
@@ -1048,17 +1109,21 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.node.id,
+                layer_filter,
             );
 
             // Render text selection highlight (if any) using cached selection ranges
-            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
-                crate::text::draw_text_selection(
-                    scene,
-                    &text_layout.layout,
-                    transform,
-                    sel_start,
-                    sel_end,
-                );
+            if layer_filter.is_none_or(|l| l == InlinePaintLayer::InFlow) {
+                if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id)
+                {
+                    crate::text::draw_text_selection(
+                        scene,
+                        &text_layout.layout,
+                        transform,
+                        sel_start,
+                        sel_end,
+                    );
+                }
             }
 
             // Render text
@@ -1071,6 +1136,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    layer_filter,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1143,6 +1209,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    layer_filter: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1202,6 +1269,7 @@ impl ElementCx<'_, '_> {
                 TextPaintOptions {
                     scale: self.scale,
                     brush_override: None,
+                    layer_filter: None,
                 },
                 self.node.id,
                 &mut draw_text_context,
@@ -1209,16 +1277,27 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_children(
+    fn draw_neg_z_layers(
         &self,
         scene: &mut impl PaintScene,
         parent_style_transform: Affine,
         clip_rect: Rect,
+        content_position: Point,
+        inline_neg_z: &[i32],
     ) {
-        // Negative z_index hoisted nodes
-
+        let mut inline_idx = 0;
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
+                while inline_idx < inline_neg_z.len()
+                    && inline_neg_z[inline_idx] <= hoisted_child.z_index
+                {
+                    self.draw_inline_layout(
+                        scene,
+                        content_position,
+                        Some(InlinePaintLayer::NegZ(inline_neg_z[inline_idx])),
+                    );
+                    inline_idx += 1;
+                }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
@@ -1232,15 +1311,34 @@ impl ElementCx<'_, '_> {
                 );
             }
         }
+        while inline_idx < inline_neg_z.len() {
+            self.draw_inline_layout(
+                scene,
+                content_position,
+                Some(InlinePaintLayer::NegZ(inline_neg_z[inline_idx])),
+            );
+            inline_idx += 1;
+        }
+    }
 
-        // Regular children
+    fn draw_paint_children(
+        &self,
+        scene: &mut impl PaintScene,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+        positioned: bool,
+    ) {
         if let Some(children) = &*self.node.paint_children.borrow() {
             for child_id in children {
+                let child = &self.context.dom.as_ref().tree()[*child_id];
+                let is_positioned = child.position() != Position::Static;
+                if is_positioned != positioned {
+                    continue;
+                }
                 // Fixed-position children of the root element are positioned against
                 // the viewport and do not scroll with it, so cancel out the viewport
                 // scroll (applied in `paint_scene`). A fixed box contained by a
                 // transformed ancestor scrolls with it like any out-of-flow box.
-                let child = &self.context.dom.as_ref().tree()[*child_id];
                 let child_transform = if child.position() == Position::Fixed
                     && Some(self.node.id) == self.context.root_element_id
                 {
@@ -1260,10 +1358,29 @@ impl ElementCx<'_, '_> {
                 self.render_node(scene, *child_id, child_transform, clip_rect);
             }
         }
+    }
 
-        // Positive z_index hoisted nodes
+    fn draw_pos_z_layers(
+        &self,
+        scene: &mut impl PaintScene,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+        content_position: Point,
+        inline_pos_z: &[i32],
+    ) {
+        let mut inline_idx = 0;
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
+                while inline_idx < inline_pos_z.len()
+                    && inline_pos_z[inline_idx] <= hoisted_child.z_index
+                {
+                    self.draw_inline_layout(
+                        scene,
+                        content_position,
+                        Some(InlinePaintLayer::PosZ(inline_pos_z[inline_idx])),
+                    );
+                    inline_idx += 1;
+                }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
@@ -1276,6 +1393,14 @@ impl ElementCx<'_, '_> {
                     clip_rect,
                 );
             }
+        }
+        while inline_idx < inline_pos_z.len() {
+            self.draw_inline_layout(
+                scene,
+                content_position,
+                Some(InlinePaintLayer::PosZ(inline_pos_z[inline_idx])),
+            );
+            inline_idx += 1;
         }
     }
 
@@ -1600,5 +1725,111 @@ fn overflow_clip_shape(
             .into()
         }
         _ => frame.padding_box_shape(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyrender::{Scene, recording::RenderCommand};
+    use blitz_dom::{Attribute, BaseDocument, DocumentConfig, UserAgentStylesheet, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    fn render_commands(build: impl FnOnce(&mut blitz_dom::DocumentMutator<'_>, blitz_dom::NodeId)) -> Vec<RenderCommand> {
+        let mut font_ctx = blitz_dom::FontContext::new();
+        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\arial.ttf") {
+            font_ctx.collection.register_fonts(bytes.into(), None);
+        }
+        let mut doc = BaseDocument::new(DocumentConfig {
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            font_ctx: Some(font_ctx),
+            ..Default::default()
+        });
+        let root = doc.root_node().id;
+        {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![style_attr("display:block")]);
+            let body = m.create_element(qual_name!("body", html), vec![style_attr("display:block;margin:0;font-family:Arial,sans-serif")]);
+            m.append_children(root, &[html]);
+            m.append_children(html, &[body]);
+            build(&mut m, body);
+        }
+        doc.resolve_at_time_origin();
+        let mut scene = Scene::new();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 800, 600, 0, 0);
+        scene.commands
+    }
+
+    fn style_attr(val: &str) -> Attribute {
+        Attribute {
+            name: blitz_dom::QualName::new(None, Default::default(), blitz_dom::local_name!("style")),
+            value: val.to_string(),
+        }
+    }
+
+    fn is_lime_fill(cmd: &RenderCommand) -> bool {
+        matches!(cmd, RenderCommand::Fill(f) if matches!(&f.brush, anyrender::Paint::Solid(c) if c.components[1] > 0.7 && c.components[2] < 0.25 && c.components[3] > 0.9))
+    }
+
+    #[test]
+    fn overlay_paint_order_follows_css_2_1_appendix_e() {
+        // Case B: z-index: 0 absolute bar + position: relative; z-index: 1 inline text -> bar before glyphs.
+        let cmds_b = render_commands(|m, body| {
+            let wrap = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:relative;display:inline-block;width:200px;height:60px;font-size:32px")],
+            );
+            let bar = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:absolute;left:0;top:0;right:0;bottom:0;background:#A3E635;z-index:0")],
+            );
+            let txt_wrap = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:relative;z-index:1")],
+            );
+            let txt = m.create_text_node("dominant");
+            m.append_children(txt_wrap, &[txt]);
+            m.append_children(wrap, &[bar, txt_wrap]);
+            m.append_children(body, &[wrap]);
+        });
+        let bar_b = cmds_b.iter().position(is_lime_fill).unwrap_or_else(|| panic!("case B lime bar missing in {:?}", cmds_b));
+        let glyphs_b = cmds_b.iter().position(|c| matches!(c, RenderCommand::GlyphRun(_))).unwrap_or_else(|| panic!("case B glyphs missing in {:?}", cmds_b));
+        assert!(bar_b < glyphs_b, "case B: z-index:0 bar ({bar_b}) must paint before z-index:1 inline text ({glyphs_b})");
+
+        // Case D: isolation: isolate + z-index: -1 absolute bar + plain inline text -> bar before glyphs.
+        let cmds_d = render_commands(|m, body| {
+            let wrap = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:relative;display:inline-block;isolation:isolate")],
+            );
+            let bar = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:absolute;left:0;top:0;right:0;bottom:0;background:#A3E635;z-index:-1")],
+            );
+            let txt = m.create_text_node("dominant");
+            m.append_children(wrap, &[bar, txt]);
+            m.append_children(body, &[wrap]);
+        });
+        let bar_d = cmds_d.iter().position(is_lime_fill).expect("case D lime bar");
+        let glyphs_d = cmds_d.iter().position(|c| matches!(c, RenderCommand::GlyphRun(_))).expect("case D glyphs");
+        assert!(bar_d < glyphs_d, "case D: z-index:-1 bar ({bar_d}) must paint before in-flow inline text ({glyphs_d})");
+
+        // Case A: position: absolute (z-index: auto) bar + non-positioned inline text -> glyphs (step 7) before bar (step 8).
+        let cmds_a = render_commands(|m, body| {
+            let wrap = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:relative;display:inline-block;width:200px;height:60px;font-size:32px")],
+            );
+            let bar = m.create_element(
+                qual_name!("span", html),
+                vec![style_attr("position:absolute;left:0;top:0;right:0;bottom:0;background:#A3E635")],
+            );
+            let txt = m.create_text_node("dominant");
+            m.append_children(wrap, &[bar, txt]);
+            m.append_children(body, &[wrap]);
+        });
+        let bar_a = cmds_a.iter().position(is_lime_fill).expect("case A lime bar");
+        let glyphs_a = cmds_a.iter().position(|c| matches!(c, RenderCommand::GlyphRun(_))).expect("case A glyphs");
+        assert!(glyphs_a < bar_a, "case A: in-flow inline text ({glyphs_a}) must paint before z-index:auto absolute bar ({bar_a})");
     }
 }
